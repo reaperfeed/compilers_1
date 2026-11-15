@@ -2,6 +2,7 @@
 
 #include <limits>
 #include <optional>
+#include <queue>
 #include <unordered_map>
 #include <vector>
 
@@ -29,6 +30,32 @@ std::optional<Integer> calculate(Opcode code, Integer a, Integer b) {
         return code == Opcode::Div ? a / b : a % b;
     default: return {};
     }
+}
+
+std::optional<bool> compare_constants(Opcode code, const Constant& left, const Constant& right) {
+    // comparisons return bool, so they use a separate folding helper
+    if (const auto* a = std::get_if<Integer>(&left.value)) {
+        const auto* b = std::get_if<Integer>(&right.value);
+        if (!b) return {};
+        // integer comparison is safe after both operands are known constants
+        switch (code) {
+        case Opcode::Eq: return *a == *b;
+        case Opcode::Ne: return *a != *b;
+        case Opcode::Lt: return *a < *b;
+        case Opcode::Gt: return *a > *b;
+        case Opcode::Le: return *a <= *b;
+        case Opcode::Ge: return *a >= *b;
+        default: return {};
+        }
+    }
+    if (const auto* a = std::get_if<bool>(&left.value)) {
+        const auto* b = std::get_if<bool>(&right.value);
+        if (!b) return {};
+        // boolean values only support equality and inequality here
+        if (code == Opcode::Eq) return *a == *b;
+        if (code == Opcode::Ne) return *a != *b;
+    }
+    return {};
 }
 
 std::vector<bool> pinned_objects(const Function& f) {
@@ -105,7 +132,7 @@ bool propagate_constants(Function& f, const TranslationUnit&, const std::vector<
     return changed;
 }
 
-// Pass 2: fold integer expressions and apply safe identities.
+// Pass 2: fold integer expressions, comparisons, branches, and safe identities.
 bool simplify_algebraic(Function& f, const TranslationUnit& u, const std::vector<bool>& pinned) {
     // this pass works only with integer results
     bool changed = false;
@@ -119,8 +146,33 @@ bool simplify_algebraic(Function& f, const TranslationUnit& u, const std::vector
         };
         for (std::size_t i = block.begin; i < block.end; ++i) {
             auto& operation = f.operations[i];
+            if (operation.opcode == Opcode::Branch) {
+                if (auto condition = constant(operation.args[0])) {
+                    if (const auto* value = std::get_if<bool>(&condition->value)) {
+                        // a known condition has only one possible successor.
+                        const auto target = *value ? operation.args[1] : operation.args[2];
+                        operation = op(Opcode::Jump, target, {}, {}, operation.loc);
+                        changed = true;
+                    }
+                }
+                continue;
+            }
             const auto destination = definition(operation);
             if (!destination) continue;
+            if (operation.opcode == Opcode::Eq || operation.opcode == Opcode::Ne ||
+                operation.opcode == Opcode::Lt || operation.opcode == Opcode::Gt ||
+                operation.opcode == Opcode::Le || operation.opcode == Opcode::Ge) {
+                // folding the comparison first can make the following branch constant
+                const auto left = constant(operation.args[1]);
+                const auto right = constant(operation.args[2]);
+                if (left && right) {
+                    if (auto value = compare_constants(operation.opcode, *left, *right)) {
+                        operation = op(Opcode::Constant, *destination,
+                                       Constant{Type::bool_type(), *value}, {}, operation.loc);
+                        changed = true;
+                    }
+                }
+            }
             if (u.object(f, *destination).type.kind == TypeKind::Int) {
                 const auto left = constant(operation.args[1]);
                 const auto right = constant(operation.args[2]);
@@ -233,6 +285,47 @@ bool eliminate_dead_code(Function& f, const TranslationUnit& u, const std::vecto
     if (result.size() != f.operations.size()) f.operations = std::move(result);
     return changed;
 }
+
+// Pass 4: remove basic blocks that cannot be reached from the entry block.
+bool eliminate_unreachable_code(Function& f) {
+    // start from the entry block and follow every CFG successor
+    if (f.cfg.blocks.empty()) return false;
+
+    std::vector<bool> reachable(f.cfg.blocks.size());
+    std::queue<std::size_t> pending;
+    reachable[0] = true;
+    pending.push(0);
+    while (!pending.empty()) {
+        const auto block = pending.front();
+        pending.pop();
+        for (const auto& edge : f.cfg.blocks[block].successors) {
+            // each discovered successor becomes reachable exactly once
+            if (!reachable[edge.block]) {
+                reachable[edge.block] = true;
+                pending.push(edge.block);
+            }
+        }
+    }
+
+    std::vector<bool> erase(f.operations.size());
+    bool changed = false;
+    for (std::size_t block = 0; block < f.cfg.blocks.size(); ++block) {
+        if (reachable[block]) continue;
+        // the whole block is dead, including its label and terminator
+        changed = true;
+        const auto& basic_block = f.cfg.blocks[block];
+        for (std::size_t i = basic_block.begin; i < basic_block.end; ++i)
+            erase[i] = true;
+    }
+    if (!changed) return false;
+
+    std::vector<Operation> result;
+    for (std::size_t i = 0; i < f.operations.size(); ++i)
+        if (!erase[i]) result.push_back(std::move(f.operations[i]));
+    f.operations = std::move(result);
+    build_cfg(f);
+    return true;
+}
 }
 
 void optimize_local(TranslationUnit& unit) {
@@ -248,6 +341,7 @@ void optimize_local(TranslationUnit& unit) {
             changed |= propagate_constants(function, unit, pinned);
             changed |= simplify_algebraic(function, unit, pinned);
             changed |= eliminate_dead_code(function, unit, pinned);
+            changed |= eliminate_unreachable_code(function);
             if (changed) build_cfg(function);
         } while (changed);
     }

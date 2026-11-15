@@ -128,3 +128,42 @@ TEST_CASE("Local optimizer: dead multiplication by zero does not delete a load")
     x.emit(op(Opcode::Mul,r,loaded,zero)); x.emit(op(Opcode::Return,r)); x.run();
     REQUIRE(x.count(Opcode::Mul)==0); REQUIRE(x.count(Opcode::Load)==1);
 }
+
+TEST_CASE("Local optimizer: removes unreachable blocks after return") {
+    Fixture x;
+    auto live = x.obj(), dead = x.obj();
+    x.number(live, 7);
+    x.emit(op(Opcode::Return, live));
+    x.number(dead, 99);
+    x.emit(op(Opcode::Return, dead));
+
+    build_cfg(x.u);
+    REQUIRE(x.f().cfg.blocks.size() == 2);
+    optimize_local(x.u);
+    REQUIRE(x.f().cfg.blocks.size() == 1);
+    REQUIRE(x.count(Opcode::Constant) == 1);
+    REQUIRE(std::get<int64_t>(std::get<Constant>(x.f().operations[1].args[1]).value) == 7);
+}
+
+TEST_CASE("Local optimizer: folds constant comparisons and branches") {
+    Fixture x;
+    auto condition = x.obj(Type::bool_type());
+    auto left = x.obj(), right = x.obj();
+    auto live = x.obj(), dead = x.obj();
+    x.number(left, 2);
+    x.number(right, 3);
+    x.emit(op(Opcode::Lt, condition, left, right));
+    x.emit(op(Opcode::Branch, condition, LabelId{1}, LabelId{2}));
+    x.emit(op(Opcode::Label, LabelId{1}));
+    x.number(live, 7);
+    x.emit(op(Opcode::Return, live));
+    x.emit(op(Opcode::Label, LabelId{2}));
+    x.number(dead, 99);
+    x.emit(op(Opcode::Return, dead));
+
+    x.run();
+    REQUIRE(x.f().cfg.blocks.size() == 2);
+    REQUIRE(x.count(Opcode::Branch) == 0);
+    REQUIRE(x.count(Opcode::Jump) == 1);
+    REQUIRE(x.count(Opcode::Constant) == 1);
+}

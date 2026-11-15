@@ -53,6 +53,18 @@ class FrontendTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(outputs["before.dot"], outputs["cfg.dot"])
 
+    def test_constant_condition_is_folded_and_false_block_is_removed(self):
+        result, outputs = self.invoke("valid/constant_condition.lang", existing=True,
+                                      check_only=True,
+                                      flags=("--optimize", "--cfg-before", "before.dot"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("lt ", outputs["before.dot"])
+        self.assertIn("branch ", outputs["before.dot"])
+        self.assertNotIn("lt ", outputs["cfg.dot"])
+        self.assertNotIn("branch ", outputs["cfg.dot"])
+        self.assertNotIn("i32 99", outputs["cfg.dot"])
+        self.assertNotIn("unreachable", outputs["cfg.dot"])
+
     def test_original_valid_programs(self):
         expected = {
             "arrays": "sum of squares 0..9 = 285",
