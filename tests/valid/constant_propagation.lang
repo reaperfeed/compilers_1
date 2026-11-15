@@ -1,6 +1,6 @@
 i32 constant_value() {
-    i32 a = 7;
-    i32 b = a;
+    i32 a = 7 * 2;
+    i32 b = a + 0;
     return b;
 }
 

@@ -46,6 +46,21 @@ TEST_CASE("Local optimizer: removes overwritten values and dead chains") {
     REQUIRE(x.count(Opcode::Constant)==1); REQUIRE(x.count(Opcode::Mul)==0);
 }
 
+TEST_CASE("Local optimizer: removes redundant assignment chains") {
+    Fixture x;
+    auto source = x.f().add_object("source", Type::int_type(), Storage::Parameter);
+    x.f().parameter_types = {Type::int_type()};
+    auto first = x.obj(), second = x.obj(), result = x.obj();
+    x.emit(op(Opcode::Add, first, source, source));
+    x.emit(op(Opcode::Copy, second, first));
+    x.emit(op(Opcode::Copy, result, second));
+    x.emit(op(Opcode::Return, result));
+    x.run();
+    REQUIRE(x.count(Opcode::Copy) == 0);
+    REQUIRE(x.count(Opcode::Add) == 0);
+    REQUIRE(std::get<ObjectId>(x.f().operations.back().args[0]) == source);
+}
+
 TEST_CASE("Local optimizer: redefinitions invalidate constants") {
     Fixture x; auto a=x.obj(), one=x.obj(), r=x.obj();
     auto p=x.f().add_object("arg",Type::int_type(),Storage::Parameter); x.f().parameter_types={Type::int_type()};

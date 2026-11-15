@@ -1,16 +1,16 @@
 #include "optimizer.hpp"
 
-#include <algorithm>
 #include <limits>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace hir {
 namespace {
 using Integer = std::int64_t;
 
-// No host signed overflow and no folding of operations that could trap.
 std::optional<Integer> calculate(Opcode code, Integer a, Integer b) {
+    // check the bounds first, then perform the operation
     const auto lo = std::numeric_limits<Integer>::min();
     const auto hi = std::numeric_limits<Integer>::max();
     switch (code) {
@@ -31,9 +31,32 @@ std::optional<Integer> calculate(Opcode code, Integer a, Integer b) {
     }
 }
 
-// A deliberately small whitelist: loads, conversions, division, shifts and
-// pointer arithmetic remain, even if unused, because they may fail at runtime.
+std::vector<bool> pinned_objects(const Function& f) {
+    // these objects cannot be freely replaced because their value may be visible through an address
+    std::vector<bool> pinned(f.objects.size());
+    for (std::size_t i = 0; i < f.objects.size(); ++i)
+        pinned[i] = !f.objects[i].type.is_scalar();
+    for (const auto& o : f.operations) {
+        if (o.opcode == Opcode::AddressOf || o.opcode == Opcode::FieldAddress || o.opcode == Opcode::ElementAddress) {
+            const auto id = std::get<ObjectId>(o.args[1]);
+            if (!id.global) pinned[id.index] = true;
+        }
+    }
+    return pinned;
+}
+
+bool rewrite_object(Operand& operand, const std::unordered_map<std::size_t, ObjectId>& aliases) {
+    // replace a temporary variable name with the original object from the copy table
+    auto* id = std::get_if<ObjectId>(&operand);
+    if (!id || id->global) return false;
+    auto it = aliases.find(id->index);
+    if (it == aliases.end() || *id == it->second) return false;
+    *id = it->second;
+    return true;
+}
+
 bool removable(const Operation& o, const Function& f, const TranslationUnit& u) {
+    // only operations without observable side effects are listed here
     switch (o.opcode) {
     case Opcode::Constant: case Opcode::Copy: return true;
     case Opcode::Add: case Opcode::Sub: case Opcode::Mul:
@@ -46,99 +69,188 @@ bool removable(const Operation& o, const Function& f, const TranslationUnit& u) 
     }
 }
 
-void optimize_function(Function& f, const TranslationUnit& u) {
+// Pass 1: propagate only known constants through copies.
+bool propagate_constants(Function& f, const TranslationUnit&, const std::vector<bool>& pinned) {
+    // the known table exists only inside one basic block
+    bool changed = false;
     const auto n = f.objects.size();
-    // Escaped/aggregate objects may be observed through aliases. Never track
-    // their constants or delete their definitions.
-    std::vector<bool> pinned(n, false);
-    for (std::size_t i = 0; i < n; ++i)
-        pinned[i] = !f.objects[i].type.is_scalar();
-    for (const auto& o : f.operations) {
-        if (o.opcode == Opcode::AddressOf || o.opcode == Opcode::FieldAddress ||
-            o.opcode == Opcode::ElementAddress) {
-            auto id = std::get<ObjectId>(o.args[1]);
-            if (!id.global) pinned[id.index] = true;
-        }
-    }
-
-    // Forward pass. HIR arithmetic operands must stay ObjectIds, so replace
-    // an entire operation with Constant/Copy instead of inserting immediates.
     for (const auto& block : f.cfg.blocks) {
         std::vector<std::optional<Constant>> known(n);
-        auto constant = [&](const Operand& a) -> std::optional<Constant> {
-            const auto* id = std::get_if<ObjectId>(&a);
+        auto constant = [&](const Operand& operand) -> std::optional<Constant> {
+            const auto* id = std::get_if<ObjectId>(&operand);
             if (!id || id->global || pinned[id->index]) return {};
             return known[id->index];
         };
         for (std::size_t i = block.begin; i < block.end; ++i) {
-            auto& o = f.operations[i];
-            const auto dst = definition(o);
-            if (!dst) continue;
-            auto left = constant(o.args[1]), right = constant(o.args[2]);
-            auto replace_constant = [&](Constant value) {
-                o = op(Opcode::Constant, *dst, std::move(value), {}, o.loc);
-            };
-            auto replace_copy = [&](Operand source) {
-                o = op(Opcode::Copy, *dst, std::move(source), {}, o.loc);
-            };
-            if (o.opcode == Opcode::Copy && left) replace_constant(*left);
-            else if (u.object(f, *dst).type.kind == TypeKind::Int) {
+            auto& operation = f.operations[i];
+            const auto destination = definition(operation);
+            if (!destination) continue;
+            if (operation.opcode == Opcode::Copy) {
+                // if the source is known, the copy can be written as an ordinary constant
+                if (auto value = constant(operation.args[1])) {
+                    operation = op(Opcode::Constant, *destination, *value, {}, operation.loc);
+                    changed = true;
+                }
+            }
+            if (!destination->global && !pinned[destination->index]) {
+                // a new definition always replaces the previous fact about the variable.
+                known[destination->index].reset();
+                if (operation.opcode == Opcode::Constant)
+                    known[destination->index] = std::get<Constant>(operation.args[1]);
+                else if (operation.opcode == Opcode::Copy)
+                    known[destination->index] = constant(operation.args[1]);
+            }
+        }
+    }
+    return changed;
+}
+
+// Pass 2: fold integer expressions and apply safe identities.
+bool simplify_algebraic(Function& f, const TranslationUnit& u, const std::vector<bool>& pinned) {
+    // this pass works only with integer results
+    bool changed = false;
+    const auto n = f.objects.size();
+    for (const auto& block : f.cfg.blocks) {
+        std::vector<std::optional<Constant>> known(n);
+        auto constant = [&](const Operand& operand) -> std::optional<Constant> {
+            const auto* id = std::get_if<ObjectId>(&operand);
+            if (!id || id->global || pinned[id->index]) return {};
+            return known[id->index];
+        };
+        for (std::size_t i = block.begin; i < block.end; ++i) {
+            auto& operation = f.operations[i];
+            const auto destination = definition(operation);
+            if (!destination) continue;
+            if (u.object(f, *destination).type.kind == TypeKind::Int) {
+                const auto left = constant(operation.args[1]);
+                const auto right = constant(operation.args[2]);
                 const auto* a = left ? std::get_if<Integer>(&left->value) : nullptr;
                 const auto* b = right ? std::get_if<Integer>(&right->value) : nullptr;
-                auto value = a && b ? calculate(o.opcode, *a, *b) : std::nullopt;
-                if (value) replace_constant(Constant{Type::int_type(), *value});
-                else if ((o.opcode == Opcode::Add && b && *b == 0) ||
-                         (o.opcode == Opcode::Sub && b && *b == 0) ||
-                         (o.opcode == Opcode::Mul && b && *b == 1) ||
-                         (o.opcode == Opcode::Div && b && *b == 1)) replace_copy(o.args[1]);
-                else if ((o.opcode == Opcode::Add && a && *a == 0) ||
-                         (o.opcode == Opcode::Mul && a && *a == 1)) replace_copy(o.args[2]);
-                else if (o.opcode == Opcode::Mul && ((a && *a == 0) || (b && *b == 0)))
-                    replace_constant(Constant{Type::int_type(), Integer{0}});
+                if (a && b) {
+                    // two known constants are folded into one
+                    if (auto value = calculate(operation.opcode, *a, *b)) {
+                        operation = op(Opcode::Constant, *destination, Constant{Type::int_type(), *value}, {}, operation.loc);
+                        changed = true;
+                    }
+                } else if ((operation.opcode == Opcode::Add && b && *b == 0) ||
+                           (operation.opcode == Opcode::Sub && b && *b == 0) ||
+                           (operation.opcode == Opcode::Mul && b && *b == 1) ||
+                           (operation.opcode == Opcode::Div && b && *b == 1)) {
+                    // the right identity element does not change the left operand
+                    operation = op(Opcode::Copy, *destination, operation.args[1], {}, operation.loc);
+                    changed = true;
+                } else if ((operation.opcode == Opcode::Add && a && *a == 0) ||
+                           (operation.opcode == Opcode::Mul && a && *a == 1)) {
+                    // the left identity element does not change the right operand
+                    operation = op(Opcode::Copy, *destination, operation.args[2], {}, operation.loc);
+                    changed = true;
+                } else if (operation.opcode == Opcode::Mul && ((a && *a == 0) || (b && *b == 0))) {
+                    // a zero multiplier gives zero even when the other multiplier is unknown
+                    operation = op(Opcode::Constant, *destination, Constant{Type::int_type(), Integer{0}}, {}, operation.loc);
+                    changed = true;
+                }
             }
-            if (!dst->global && !pinned[dst->index]) {
-                known[dst->index].reset(); // every redefinition kills the old fact
-                if (o.opcode == Opcode::Constant)
-                    known[dst->index] = std::get<Constant>(o.args[1]);
-                else if (o.opcode == Opcode::Copy) known[dst->index] = constant(o.args[1]);
+            if (!destination->global && !pinned[destination->index]) {
+                known[destination->index].reset();
+                if (operation.opcode == Opcode::Constant)
+                    known[destination->index] = std::get<Constant>(operation.args[1]);
+                else if (operation.opcode == Opcode::Copy)
+                    known[destination->index] = constant(operation.args[1]);
+            }
+        }
+    }
+    return changed;
+}
+
+// Pass 3: forward copy substitution and backward local DCE.
+bool eliminate_dead_code(Function& f, const TranslationUnit& u, const std::vector<bool>& pinned) {
+    // remove intermediate copies first so DCE sees their real sources.
+    bool changed = false;
+    std::vector<bool> copy_erase(f.operations.size());
+    for (const auto& block : f.cfg.blocks) {
+        std::unordered_map<std::size_t, ObjectId> aliases;
+        for (std::size_t i = block.begin; i < block.end; ++i) {
+            auto& operation = f.operations[i];
+            if (operation.opcode == Opcode::Branch || operation.opcode == Opcode::Return ||
+                operation.opcode == Opcode::Store)
+                rewrite_object(operation.args[0], aliases);
+            for (std::size_t arg = 1; arg < operation.args.size(); ++arg)
+                rewrite_object(operation.args[arg], aliases);
+            for (auto& argument : operation.arguments) {
+                Operand operand = argument;
+                if (rewrite_object(operand, aliases)) argument = std::get<ObjectId>(operand);
+            }
+            const auto destination = definition(operation);
+            if (destination && !destination->global) {
+                // redefining the object invalidates its old alias
+                aliases.erase(destination->index);
+                if (operation.opcode == Opcode::Copy && !pinned[destination->index]) {
+                    if (const auto* source = std::get_if<ObjectId>(&operation.args[1])) {
+                        aliases[destination->index] = *source;
+                        // all following reads of destination can use source directly
+                        copy_erase[i] = true;
+                        changed = true;
+                    }
+                }
             }
         }
     }
 
-    // Backward pass, local DCE. Conservatively keep any value used in another
-    // block; no global liveness fixed point is needed for this lab.
-    std::vector<bool> erase(f.operations.size(), false);
+    if (changed) {
+        // removing copies changed the basic-block ranges
+        std::vector<Operation> result;
+        for (std::size_t i = 0; i < f.operations.size(); ++i)
+            if (!copy_erase[i]) result.push_back(std::move(f.operations[i]));
+        f.operations = std::move(result);
+        build_cfg(f);
+    }
+
+    std::vector<bool> live(pinned.size(), false);
+    std::vector<bool> erase(f.operations.size());
     for (const auto& block : f.cfg.blocks) {
-        auto live = pinned;
-        for (std::size_t i = 0; i < f.operations.size(); ++i) {
-            if (i >= block.begin && i < block.end) continue;
-            for (auto id : uses(f.operations[i], f, u))
-                if (!id.global) live[id.index] = true;
-        }
+        // the second step goes right to left so real value consumers are seen first
+        live = pinned;
+        for (std::size_t i = 0; i < f.operations.size(); ++i)
+            if (i < block.begin || i >= block.end)
+                for (auto id : uses(f.operations[i], f, u)) if (!id.global) live[id.index] = true;
         for (std::size_t i = block.end; i-- > block.begin;) {
-            const auto& o = f.operations[i];
-            auto dst = definition(o);
-            if (dst && !dst->global && !pinned[dst->index] &&
-                !live[dst->index] && removable(o, f, u)) {
+            const auto& operation = f.operations[i];
+            const auto destination = definition(operation);
+            if (destination && !destination->global && !pinned[destination->index] &&
+                !live[destination->index] && removable(operation, f, u)) {
+                // the result is unused and the operation is safe to remove
                 erase[i] = true;
-                continue; // erased instructions do not make their operands live
+                changed = true;
+                continue;
             }
-            if (dst && !dst->global) live[dst->index] = pinned[dst->index];
-            for (auto id : uses(o, f, u))
-                if (!id.global) live[id.index] = true;
+            if (destination && !destination->global) live[destination->index] = pinned[destination->index];
+            for (auto id : uses(operation, f, u)) if (!id.global) live[id.index] = true;
         }
     }
     std::vector<Operation> result;
     for (std::size_t i = 0; i < f.operations.size(); ++i)
         if (!erase[i]) result.push_back(std::move(f.operations[i]));
-    f.operations = std::move(result);
+    if (result.size() != f.operations.size()) f.operations = std::move(result);
+    return changed;
 }
 }
 
 void optimize_local(TranslationUnit& unit) {
     verify(unit);
-    for (auto& f : unit.functions)
-        if (!f.external) optimize_function(f, unit);
+    for (auto& function : unit.functions) {
+        if (function.external) continue;
+        const auto pinned = pinned_objects(function);
+        build_cfg(function);
+        bool changed;
+        do {
+            // repeat passes while removing copies exposes new DCE opportunities
+            changed = false;
+            changed |= propagate_constants(function, unit, pinned);
+            changed |= simplify_algebraic(function, unit, pinned);
+            changed |= eliminate_dead_code(function, unit, pinned);
+            if (changed) build_cfg(function);
+        } while (changed);
+    }
     build_cfg(unit);
     verify(unit);
 }
