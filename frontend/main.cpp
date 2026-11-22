@@ -4,6 +4,7 @@
 #include "lexer.hpp"
 #include "hir/lowering.hpp"
 #include "hir/optimizer.hpp"
+#include "hir/loop_optimizer.hpp"
 #include "lir/lowering.hpp"
 #include "lir/c_codegen.hpp"
 #include "parser.hpp"
@@ -17,7 +18,7 @@
 
 namespace {
 void usage(const char* executable) {
-    std::cerr << "Usage: " << executable << " [--optimize] [--check-only] [--hir PATH] [--cfg PATH] [--cfg-before PATH] [--lir PATH] [--emit-c PATH] [--ast PATH] <file.lang> [args...]\n";
+    std::cerr << "Usage: " << executable << " [--optimize] [--check-only] [--hir PATH] [--cfg PATH] [--cfg-before PATH] [--rpo PATH] [--dom PATH] [--loops PATH] [--analysis-dot PATH] [--lir PATH] [--emit-c PATH] [--ast PATH] <file.lang> [args...]\n";
 }
 template <class Action>
 void write(const std::string& path, Action&& action) {
@@ -43,7 +44,7 @@ int main(int argc, char** argv) {
     bool check_only = false;
     bool optimize = false;
     std::string ast_path = "ast.dot", hir_path = "hir.txt", cfg_path = "cfg.dot", lir_path = "lir.txt";
-    std::string c_path, cfg_before_path;
+    std::string c_path, cfg_before_path, rpo_path, dominators_path, loops_path, analysis_dot_path;
     int index = 1;
     while (index < argc) {
         std::string option = argv[index];
@@ -51,11 +52,17 @@ int main(int argc, char** argv) {
         if (option == "--help" || option == "-h") { usage(argv[0]); return 0; }
         if (option == "--optimize") { optimize = true; ++index; continue; }
         if (option == "--check-only") { check_only = true; ++index; continue; }
-        if (option == "--hir" || option == "--cfg" || option == "--cfg-before" || option == "--lir" || option == "--emit-c" || option == "--ast") {
+        if (option == "--hir" || option == "--cfg" || option == "--cfg-before" || option == "--rpo" ||
+            option == "--dom" || option == "--loops" || option == "--analysis-dot" ||
+            option == "--lir" || option == "--emit-c" || option == "--ast") {
             if (index + 1 >= argc) { usage(argv[0]); return 1; }
             if (option == "--hir") hir_path = argv[index + 1];
             else if (option == "--cfg") cfg_path = argv[index + 1];
             else if (option == "--cfg-before") cfg_before_path = argv[index + 1];
+            else if (option == "--rpo") rpo_path = argv[index + 1];
+            else if (option == "--dom") dominators_path = argv[index + 1];
+            else if (option == "--loops") loops_path = argv[index + 1];
+            else if (option == "--analysis-dot") analysis_dot_path = argv[index + 1];
             else if (option == "--lir") lir_path = argv[index + 1];
             else if (option == "--emit-c") c_path = argv[index + 1];
             else ast_path = argv[index + 1];
@@ -82,6 +89,22 @@ int main(int argc, char** argv) {
         if (!cfg_before_path.empty()) {
             write(cfg_before_path, [&](auto& out) { hir::dump_cfg_dot(unit, out); });
             std::cout << "[CFG before optimization written to " << cfg_before_path << "]\n";
+        }
+        if (!rpo_path.empty()) {
+            write(rpo_path, [&](auto& out) { hir::dump_rpo(unit, out); });
+            std::cout << "[RPO written to " << rpo_path << "]\n";
+        }
+        if (!dominators_path.empty()) {
+            write(dominators_path, [&](auto& out) { hir::dump_dominators(unit, out); });
+            std::cout << "[Dominators written to " << dominators_path << "]\n";
+        }
+        if (!loops_path.empty()) {
+            write(loops_path, [&](auto& out) { hir::dump_loops(unit, out); });
+            std::cout << "[Loops written to " << loops_path << "]\n";
+        }
+        if (!analysis_dot_path.empty()) {
+            write(analysis_dot_path, [&](auto& out) { hir::dump_loop_analysis_dot(unit, out); });
+            std::cout << "[Loop analysis DOT written to " << analysis_dot_path << "]\n";
         }
         if (optimize) hir::optimize_local(unit);
         auto low_unit = lir::lower(unit);

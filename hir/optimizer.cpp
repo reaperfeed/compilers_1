@@ -1,4 +1,5 @@
 #include "optimizer.hpp"
+#include "loop_optimizer.hpp"
 
 #include <limits>
 #include <optional>
@@ -96,7 +97,7 @@ bool removable(const Operation& o, const Function& f, const TranslationUnit& u) 
     }
 }
 
-// Pass 1: propagate only known constants through copies.
+// Pass 1: propagate only known constants through copies
 bool propagate_constants(Function& f, const TranslationUnit&, const std::vector<bool>& pinned) {
     // the known table exists only inside one basic block
     bool changed = false;
@@ -120,7 +121,7 @@ bool propagate_constants(Function& f, const TranslationUnit&, const std::vector<
                 }
             }
             if (!destination->global && !pinned[destination->index]) {
-                // a new definition always replaces the previous fact about the variable.
+                // a new definition always replaces the previous fact about the variable
                 known[destination->index].reset();
                 if (operation.opcode == Opcode::Constant)
                     known[destination->index] = std::get<Constant>(operation.args[1]);
@@ -132,7 +133,7 @@ bool propagate_constants(Function& f, const TranslationUnit&, const std::vector<
     return changed;
 }
 
-// Pass 2: fold integer expressions, comparisons, branches, and safe identities.
+// Pass 2: fold integer expressions, comparisons, branches, and safe identities
 bool simplify_algebraic(Function& f, const TranslationUnit& u, const std::vector<bool>& pinned) {
     // this pass works only with integer results
     bool changed = false;
@@ -149,7 +150,7 @@ bool simplify_algebraic(Function& f, const TranslationUnit& u, const std::vector
             if (operation.opcode == Opcode::Branch) {
                 if (auto condition = constant(operation.args[0])) {
                     if (const auto* value = std::get_if<bool>(&condition->value)) {
-                        // a known condition has only one possible successor.
+                        // a known condition has only one possible successor
                         const auto target = *value ? operation.args[1] : operation.args[2];
                         operation = op(Opcode::Jump, target, {}, {}, operation.loc);
                         changed = true;
@@ -214,11 +215,19 @@ bool simplify_algebraic(Function& f, const TranslationUnit& u, const std::vector
     return changed;
 }
 
-// Pass 3: forward copy substitution and backward local DCE.
+// Pass 3: forward copy substitution and backward local DCE
 bool eliminate_dead_code(Function& f, const TranslationUnit& u, const std::vector<bool>& pinned) {
-    // remove intermediate copies first so DCE sees their real sources.
+    // remove intermediate copies first so DCE sees their real sources
     bool changed = false;
     std::vector<bool> copy_erase(f.operations.size());
+    auto used_outside_block = [&](ObjectId object, const BasicBlock& block) {
+        for (std::size_t i = 0; i < f.operations.size(); ++i) {
+            if (i >= block.begin && i < block.end) continue;
+            for (const auto used : uses(f.operations[i], f, u))
+                if (used == object) return true;
+        }
+        return false;
+    };
     for (const auto& block : f.cfg.blocks) {
         std::unordered_map<std::size_t, ObjectId> aliases;
         for (std::size_t i = block.begin; i < block.end; ++i) {
@@ -236,7 +245,8 @@ bool eliminate_dead_code(Function& f, const TranslationUnit& u, const std::vecto
             if (destination && !destination->global) {
                 // redefining the object invalidates its old alias
                 aliases.erase(destination->index);
-                if (operation.opcode == Opcode::Copy && !pinned[destination->index]) {
+                if (operation.opcode == Opcode::Copy && !pinned[destination->index] &&
+                    !used_outside_block(*destination, block)) {
                     if (const auto* source = std::get_if<ObjectId>(&operation.args[1])) {
                         aliases[destination->index] = *source;
                         // all following reads of destination can use source directly
@@ -282,11 +292,11 @@ bool eliminate_dead_code(Function& f, const TranslationUnit& u, const std::vecto
     std::vector<Operation> result;
     for (std::size_t i = 0; i < f.operations.size(); ++i)
         if (!erase[i]) result.push_back(std::move(f.operations[i]));
-    if (result.size() != f.operations.size()) f.operations = std::move(result);
+    f.operations = std::move(result);
     return changed;
 }
 
-// Pass 4: remove basic blocks that cannot be reached from the entry block.
+// Pass 4: remove basic blocks that cannot be reached from the entry block
 bool eliminate_unreachable_code(Function& f) {
     // start from the entry block and follow every CFG successor
     if (f.cfg.blocks.empty()) return false;
@@ -340,8 +350,11 @@ void optimize_local(TranslationUnit& unit) {
             changed = false;
             changed |= propagate_constants(function, unit, pinned);
             changed |= simplify_algebraic(function, unit, pinned);
+            build_cfg(function);
             changed |= eliminate_dead_code(function, unit, pinned);
+            build_cfg(function);
             changed |= eliminate_unreachable_code(function);
+            changed |= hoist_loop_invariants(function);
             if (changed) build_cfg(function);
         } while (changed);
     }

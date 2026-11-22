@@ -1,14 +1,21 @@
 #include <catch2/catch_test_macros.hpp>
 #include "optimizer.hpp"
+#include "loop_optimizer.hpp"
 #include <algorithm>
 #include <limits>
 #include <sstream>
+#include <utility>
 
 namespace {
 using namespace hir;
 struct Fixture {
     TranslationUnit u;
-    Fixture() { Function f; f.name = "test"; f.result = Type::int_type(); u.functions.push_back(f); }
+    explicit Fixture(Type result = Type::int_type()) {
+        Function f;
+        f.name = "test";
+        f.result = std::move(result);
+        u.functions.push_back(f);
+    }
     Function& f() { return u.functions[0]; }
     ObjectId obj(Type t = Type::int_type()) { return f().add_object("v", t); }
     void emit(Operation o) { f().operations.push_back(o); }
@@ -119,6 +126,31 @@ TEST_CASE("Local optimizer: preserves global writes and unused calls") {
     REQUIRE(x.count(Opcode::Call)==1); REQUIRE(x.count(Opcode::Constant)==1);
 }
 
+TEST_CASE("Local optimizer: preserves call arguments while rewriting copies") {
+    Fixture x;
+    Function callee;
+    callee.name = "callee";
+    callee.external = true;
+    callee.result = Type::int_type();
+    callee.parameter_types = {Type::int_type()};
+    x.u.functions.push_back(callee);
+    auto value = x.obj(), copy = x.obj(), result = x.obj();
+    x.number(value, 12);
+    x.emit(op(Opcode::Copy, copy, value));
+    auto call = op(Opcode::Call, result, FunctionId{1});
+    call.arguments = {copy};
+    x.emit(call);
+    x.emit(op(Opcode::Return, result));
+
+    x.run();
+    const auto& calls = x.f().operations;
+    const auto it = std::find_if(calls.begin(), calls.end(), [](const auto& operation) {
+        return operation.opcode == Opcode::Call;
+    });
+    REQUIRE(it != calls.end());
+    REQUIRE(it->arguments.size() == 1);
+}
+
 TEST_CASE("Local optimizer: dead multiplication by zero does not delete a load") {
     Fixture x;
     auto p=x.f().add_object("ptr",Type::pointer(Type::int_type()),Storage::Parameter);
@@ -143,6 +175,29 @@ TEST_CASE("Local optimizer: removes unreachable blocks after return") {
     REQUIRE(x.f().cfg.blocks.size() == 1);
     REQUIRE(x.count(Opcode::Constant) == 1);
     REQUIRE(std::get<int64_t>(std::get<Constant>(x.f().operations[1].args[1]).value) == 7);
+}
+
+TEST_CASE("Loop analysis: computes RPO dominators and a natural loop") {
+    Fixture x(Type::void_type());
+    auto condition = x.f().add_object("condition", Type::bool_type(), Storage::Parameter);
+    x.f().parameter_types = {Type::bool_type()};
+    x.emit(op(Opcode::Label, LabelId{0}));
+    x.emit(op(Opcode::Branch, condition, LabelId{1}, LabelId{2}));
+    x.emit(op(Opcode::Label, LabelId{1}));
+    x.emit(op(Opcode::Jump, LabelId{0}));
+    x.emit(op(Opcode::Label, LabelId{2}));
+    x.emit(op(Opcode::Return));
+    build_cfg(x.u);
+
+    const auto dominators = analyze_dominators(x.f());
+    REQUIRE(dominators.rpo.size() == 3);
+    REQUIRE(dominators.rpo.front() == 0);
+    REQUIRE(dominators.dominators[1][0]);
+    REQUIRE(dominators.dominators[1][1]);
+    const auto loops = find_natural_loops(x.f(), dominators);
+    REQUIRE(loops.size() == 1);
+    REQUIRE(loops[0].header == 0);
+    REQUIRE(loops[0].preheader == static_cast<std::size_t>(-1));
 }
 
 TEST_CASE("Local optimizer: folds constant comparisons and branches") {

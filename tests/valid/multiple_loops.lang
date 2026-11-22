@@ -1,0 +1,26 @@
+// Expected result: 38.
+i32 main() {
+    i32 i = 0;
+    i32 total = 0;
+
+    while (i < 3) {
+        i32 outer_step = 2 * 3;
+        total += outer_step;
+        i += 1;
+    }
+
+    i32 j = 0;
+    while (j < 2) {
+        i32 inner = 0;
+        i32 k = 0;
+        while (k < 2) {
+            i32 nested_step = 4 + 1;
+            inner += nested_step;
+            k += 1;
+        }
+        total += inner;
+        j += 1;
+    }
+
+    return total;
+}

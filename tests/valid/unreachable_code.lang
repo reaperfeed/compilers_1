@@ -1,0 +1,7 @@
+i32 main() {
+    i32 live = 7;
+    return live;
+
+    i32 dead = 99;
+    return dead;
+}
