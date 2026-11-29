@@ -11,7 +11,7 @@ del sys.argv[1:]
 
 
 class FrontendTests(unittest.TestCase):
-    def invoke(self, source, *, existing=False, check_only=False, args=()):
+    def invoke(self, source, *, existing=False, check_only=False, args=(), flags=()):
         with tempfile.TemporaryDirectory(prefix="frontend-", dir=Path.cwd()) as temp:
             cwd = Path(temp)
             if existing:
@@ -19,12 +19,12 @@ class FrontendTests(unittest.TestCase):
             else:
                 path = cwd / "input.lang"
                 path.write_text(source, encoding="utf-8")
-            command = [str(EXECUTABLE)]
+            command = [str(EXECUTABLE), *flags]
             if check_only:
                 command.append("--check-only")
             command += [str(path), *args]
             result = subprocess.run(command, cwd=cwd, text=True, capture_output=True, timeout=30)
-            outputs = {name: (cwd / name).read_text() for name in ("hir.txt", "cfg.dot") if (cwd / name).exists()}
+            outputs = {name: (cwd / name).read_text() for name in ("hir.txt", "cfg.dot", "lir.txt", "before.dot") if (cwd / name).exists()}
             return result, outputs
 
     def valid(self, source, expected=None, *, existing=False, args=()):
@@ -32,9 +32,38 @@ class FrontendTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("function", outputs["hir.txt"])
         self.assertIn("digraph CFG", outputs["cfg.dot"])
+        self.assertIn("function", outputs["lir.txt"])
         if expected:
             self.assertIn(expected, result.stdout)
         return result, outputs
+
+    def test_cfg_before_and_after_in_one_run(self):
+        source = 'i32 main() { i32 a = 2; return a + 3; }'
+        original, baseline = self.invoke(source, check_only=True)
+        self.assertEqual(original.returncode, 0, original.stderr)
+        result, outputs = self.invoke(source, check_only=True,
+                                      flags=("--optimize", "--cfg-before", "before.dot"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(outputs["before.dot"], baseline["cfg.dot"])
+        self.assertIn("add ", outputs["before.dot"])
+        self.assertNotIn("add ", outputs["cfg.dot"])
+        self.assertIn("i32 5", outputs["cfg.dot"])
+        result, outputs = self.invoke(source, check_only=True,
+                                      flags=("--cfg-before", "before.dot"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(outputs["before.dot"], outputs["cfg.dot"])
+
+    def test_constant_condition_is_folded_and_false_block_is_removed(self):
+        result, outputs = self.invoke("valid/constant_condition.lang", existing=True,
+                                      check_only=True,
+                                      flags=("--optimize", "--cfg-before", "before.dot"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("lt ", outputs["before.dot"])
+        self.assertIn("branch ", outputs["before.dot"])
+        self.assertNotIn("lt ", outputs["cfg.dot"])
+        self.assertNotIn("branch ", outputs["cfg.dot"])
+        self.assertNotIn("i32 99", outputs["cfg.dot"])
+        self.assertNotIn("unreachable", outputs["cfg.dot"])
 
     def test_original_valid_programs(self):
         expected = {
@@ -49,6 +78,28 @@ class FrontendTests(unittest.TestCase):
         for name, output in expected.items():
             with self.subTest(name=name):
                 self.valid(f"valid/{name}.lang", output, existing=True, args=("-test",))
+
+    def test_existing_multiple_loops_hoists_the_inner_constant_beyond_the_outer_loop(self):
+        result, outputs = self.invoke("valid/multiple_loops.lang", existing=True, check_only=True,
+                                      flags=("--optimize",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # L3 is the preheader of the outer loop, L5 is the preheader of the inner loop
+        outer_preheader = outputs["hir.txt"].split("  label L3\n", 1)[1].split("  label L4\n", 1)[0]
+        self.assertIn("i32 5", outer_preheader)
+        inner_preheader = outputs["hir.txt"].split("  label L5\n", 1)[1].split("  label L7\n", 1)[0]
+        # Both counters and accumulators must still be reset on each outer iteration
+        self.assertEqual(inner_preheader.count("i32 0"), 2)
+
+    def test_nested_loop_invariants_stop_at_the_correct_nesting_level(self):
+        result, outputs = self.invoke("valid/nested_loop_invariants.lang", existing=True,
+                                      check_only=True, flags=("--optimize",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        function = outputs["hir.txt"].split("(accumulate)", 1)[1].split("\nfunction ", 1)[0]
+        entry, loops = function.split("  label L1\n", 1)
+        self.assertIn("  mul ", entry)
+        self.assertNotIn("  mul ", loops)
+        outer_body = loops.split("  label L2\n", 1)[1].split("  label L4\n", 1)[0]
+        self.assertIn("  add ", outer_body)
 
     def test_original_invalid_programs(self):
         for path in sorted((TESTS / "invalid").glob("*.lang")):
@@ -192,10 +243,10 @@ class FrontendTests(unittest.TestCase):
             cwd = Path(temp)
             source = cwd / "source.lang"
             source.write_text("i32 main() { return 0; }")
-            result = subprocess.run([str(EXECUTABLE), "--check-only", "--hir", "out.hir", "--cfg", "out.dot",
+            result = subprocess.run([str(EXECUTABLE), "--check-only", "--hir", "out.hir", "--cfg", "out.dot", "--lir", "out.lir",
                                      "--ast", "tree.dot", str(source)], cwd=cwd, capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
-            for name in ("out.hir", "out.dot", "tree.dot"):
+            for name in ("out.hir", "out.dot", "out.lir", "tree.dot"):
                 self.assertGreater((cwd / name).stat().st_size, 0)
 
 

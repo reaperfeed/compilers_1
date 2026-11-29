@@ -1,0 +1,9 @@
+i32 constant_value() {
+    i32 a = 7 * 2;
+    i32 b = a + 0;
+    return b;
+}
+
+i32 main() {
+    return constant_value();
+}
