@@ -79,6 +79,28 @@ class FrontendTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.valid(f"valid/{name}.lang", output, existing=True, args=("-test",))
 
+    def test_existing_multiple_loops_hoists_the_inner_constant_beyond_the_outer_loop(self):
+        result, outputs = self.invoke("valid/multiple_loops.lang", existing=True, check_only=True,
+                                      flags=("--optimize",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # L3 is the preheader of the outer loop, L5 is the preheader of the inner loop
+        outer_preheader = outputs["hir.txt"].split("  label L3\n", 1)[1].split("  label L4\n", 1)[0]
+        self.assertIn("i32 5", outer_preheader)
+        inner_preheader = outputs["hir.txt"].split("  label L5\n", 1)[1].split("  label L7\n", 1)[0]
+        # Both counters and accumulators must still be reset on each outer iteration
+        self.assertEqual(inner_preheader.count("i32 0"), 2)
+
+    def test_nested_loop_invariants_stop_at_the_correct_nesting_level(self):
+        result, outputs = self.invoke("valid/nested_loop_invariants.lang", existing=True,
+                                      check_only=True, flags=("--optimize",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        function = outputs["hir.txt"].split("(accumulate)", 1)[1].split("\nfunction ", 1)[0]
+        entry, loops = function.split("  label L1\n", 1)
+        self.assertIn("  mul ", entry)
+        self.assertNotIn("  mul ", loops)
+        outer_body = loops.split("  label L2\n", 1)[1].split("  label L4\n", 1)[0]
+        self.assertIn("  add ", outer_body)
+
     def test_original_invalid_programs(self):
         for path in sorted((TESTS / "invalid").glob("*.lang")):
             with self.subTest(name=path.name):

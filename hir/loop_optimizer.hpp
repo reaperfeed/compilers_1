@@ -26,7 +26,7 @@ struct NaturalLoop {
 [[nodiscard]] std::vector<NaturalLoop> find_natural_loops(const Function& function,
                                                            const DominatorInfo& dominators);
 
-// Hoists safe invariant HIR operations into a unique loop preheader
+// Hoists safe invariants through nested loops until no further movement is possible
 bool hoist_loop_invariants(Function& function);
 
 void dump_rpo(const TranslationUnit& unit, std::ostream& out);

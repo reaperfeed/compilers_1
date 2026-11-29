@@ -68,6 +68,23 @@ class CodegenTests(unittest.TestCase):
     def test_constant_return(self):
         self.source("i32 main() { return 2 + 3; }", code=5)
 
+    def test_existing_multiple_loops(self):
+        self.source("tests/valid/multiple_loops.lang", code=38, existing=True)
+
+    def test_nested_loop_invariants(self):
+        self.source("tests/valid/nested_loop_invariants.lang", code=52, existing=True)
+
+    def test_loop_with_zero_iterations_preserves_the_previous_value(self):
+        self.source("""
+            i32 run(i32 count) {
+                i32 value = 7;
+                i32 i = 0;
+                while (i < count) { value = 99; i += 1; }
+                return value;
+            }
+            i32 main() { return run(0); }
+        """, code=7)
+
     def test_invalid_main_signature(self):
         for text in ["f32 main() { return 1.0; }", "i32 main(bool argc) { return 0; }"]:
             with self.subTest(source=text), tempfile.TemporaryDirectory(prefix="c-main-") as directory:

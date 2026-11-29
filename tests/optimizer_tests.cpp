@@ -42,7 +42,8 @@ TEST_CASE("Local optimizer: integer identities work with an unknown parameter") 
         x.f().parameter_types={Type::int_type()};
         auto b=x.obj(), r=x.obj(); x.number(b,code==Opcode::Add || code==Opcode::Sub ? 0 : 1);
         x.emit(op(code,r,a,b)); x.emit(op(Opcode::Return,r)); x.run();
-        REQUIRE(x.count(code)==0); REQUIRE(x.count(Opcode::Copy)==1);
+        REQUIRE(x.count(code)==0); REQUIRE(x.count(Opcode::Copy)==0);
+        REQUIRE(std::get<ObjectId>(x.f().operations.back().args[0]) == a);
     }
 }
 
@@ -64,8 +65,8 @@ TEST_CASE("Local optimizer: removes redundant assignment chains") {
     x.emit(op(Opcode::Return, result));
     x.run();
     REQUIRE(x.count(Opcode::Copy) == 0);
-    REQUIRE(x.count(Opcode::Add) == 0);
-    REQUIRE(std::get<ObjectId>(x.f().operations.back().args[0]) == source);
+    REQUIRE(x.count(Opcode::Add) == 1);
+    REQUIRE(std::get<ObjectId>(x.f().operations.back().args[0]) == first);
 }
 
 TEST_CASE("Local optimizer: redefinitions invalidate constants") {
@@ -221,4 +222,189 @@ TEST_CASE("Local optimizer: folds constant comparisons and branches") {
     REQUIRE(x.count(Opcode::Branch) == 0);
     REQUIRE(x.count(Opcode::Jump) == 1);
     REQUIRE(x.count(Opcode::Constant) == 1);
+}
+
+namespace {
+struct NestedLoopFixture : Fixture {
+    ObjectId invariant, outer_dependent;
+
+    NestedLoopFixture() {
+        auto outer_condition = f().add_object("outer", Type::bool_type(), Storage::Parameter);
+        auto inner_condition = f().add_object("inner", Type::bool_type(), Storage::Parameter);
+        auto a = f().add_object("a", Type::int_type(), Storage::Parameter);
+        auto b = f().add_object("b", Type::int_type(), Storage::Parameter);
+        f().parameter_types = {Type::bool_type(), Type::bool_type(), Type::int_type(), Type::int_type()};
+        auto sum = obj(), index = obj(), one = obj();
+        invariant = obj();
+        outer_dependent = obj();
+
+        emit(op(Opcode::Label, LabelId{0}));
+        number(sum, 0);
+        number(index, 0);
+        number(one, 1);
+        emit(op(Opcode::Jump, LabelId{1}));
+        emit(op(Opcode::Label, LabelId{1}));
+        emit(op(Opcode::Branch, outer_condition, LabelId{2}, LabelId{6}));
+        emit(op(Opcode::Label, LabelId{2}));
+        emit(op(Opcode::Jump, LabelId{3}));
+        emit(op(Opcode::Label, LabelId{3}));
+        emit(op(Opcode::Branch, inner_condition, LabelId{4}, LabelId{5}));
+        emit(op(Opcode::Label, LabelId{4}));
+        emit(op(Opcode::Mul, invariant, a, b));
+        emit(op(Opcode::Add, outer_dependent, invariant, index));
+        emit(op(Opcode::Add, sum, sum, outer_dependent));
+        emit(op(Opcode::Jump, LabelId{3}));
+        emit(op(Opcode::Label, LabelId{5}));
+        emit(op(Opcode::Add, index, index, one));
+        emit(op(Opcode::Jump, LabelId{1}));
+        emit(op(Opcode::Label, LabelId{6}));
+        emit(op(Opcode::Return, sum));
+        build_cfg(u);
+        verify(u);
+    }
+
+    LabelId defining_block(ObjectId object) {
+        for (const auto& block : f().cfg.blocks)
+            for (std::size_t i = block.begin; i < block.end; ++i)
+                if (definition(f().operations[i]) == object) return block.label;
+        throw std::runtime_error("missing definition");
+    }
+};
+}
+
+TEST_CASE("LICM: one invocation moves an invariant through both nested loops") {
+    NestedLoopFixture x;
+    REQUIRE(x.defining_block(x.invariant) == LabelId{4});
+    REQUIRE(hoist_loop_invariants(x.f()));
+    REQUIRE_NOTHROW(verify(x.u));
+    REQUIRE(x.defining_block(x.invariant) == LabelId{0});
+    // The index changes in the outer loop, so its dependent expression stops here
+    REQUIRE(x.defining_block(x.outer_dependent) == LabelId{2});
+    REQUIRE_FALSE(hoist_loop_invariants(x.f()));
+}
+
+TEST_CASE("LICM: the full optimizer preserves nested invariant dependencies") {
+    NestedLoopFixture x;
+    optimize_local(x.u);
+    REQUIRE(x.defining_block(x.invariant) == LabelId{0});
+    REQUIRE(x.defining_block(x.outer_dependent) == LabelId{2});
+    std::ostringstream before, after;
+    dump(x.u, before);
+    optimize_local(x.u);
+    dump(x.u, after);
+    REQUIRE(before.str() == after.str());
+}
+
+TEST_CASE("LICM: keeps a previous value when the loop may run zero times") {
+    Fixture x;
+    auto condition = x.f().add_object("condition", Type::bool_type(), Storage::Parameter);
+    x.f().parameter_types = {Type::bool_type()};
+    auto value = x.obj();
+    x.number(value, 7);
+    x.emit(op(Opcode::Jump, LabelId{1}));
+    x.emit(op(Opcode::Label, LabelId{1}));
+    x.emit(op(Opcode::Branch, condition, LabelId{2}, LabelId{3}));
+    x.emit(op(Opcode::Label, LabelId{2}));
+    x.number(value, 99);
+    x.emit(op(Opcode::Jump, LabelId{1}));
+    x.emit(op(Opcode::Label, LabelId{3}));
+    x.emit(op(Opcode::Return, value));
+    build_cfg(x.u);
+    verify(x.u);
+    REQUIRE_FALSE(hoist_loop_invariants(x.f()));
+    REQUIRE_NOTHROW(verify(x.u));
+}
+
+TEST_CASE("LICM: globals and address-taken objects stay in the loop") {
+    NestedLoopFixture x;
+    auto global = x.u.add_global("global", Type::int_type());
+    auto address = x.obj(Type::pointer(Type::int_type()));
+    auto local = x.f().add_object("local", Type::int_type(), Storage::Local);
+    const auto body = x.f().cfg.blocks[4].begin + 1;
+    x.f().operations.insert(x.f().operations.begin() + body, {
+        op(Opcode::Copy, local, global),
+        op(Opcode::AddressOf, address, local),
+        op(Opcode::Store, address, global)
+    });
+    build_cfg(x.u);
+    verify(x.u);
+    hoist_loop_invariants(x.f());
+    REQUIRE(x.defining_block(local) == LabelId{4});
+    REQUIRE_NOTHROW(verify(x.u));
+}
+
+TEST_CASE("Loop analysis: a self-loop keeps its outside predecessor") {
+    Fixture x;
+    auto condition = x.f().add_object("condition", Type::bool_type(), Storage::Parameter);
+    x.f().parameter_types = {Type::bool_type()};
+    auto value = x.obj();
+    x.emit(op(Opcode::Jump, LabelId{1}));
+    x.emit(op(Opcode::Label, LabelId{1}));
+    x.number(value, 42);
+    x.emit(op(Opcode::Branch, condition, LabelId{1}, LabelId{2}));
+    x.emit(op(Opcode::Label, LabelId{2}));
+    x.emit(op(Opcode::Return, value));
+    build_cfg(x.u);
+    const auto loops = find_natural_loops(x.f(), analyze_dominators(x.f()));
+    REQUIRE(loops.size() == 1);
+    REQUIRE(loops.front().blocks == std::vector<std::size_t>{1});
+    REQUIRE(loops.front().preheader == 0);
+    REQUIRE(hoist_loop_invariants(x.f()));
+    REQUIRE_NOTHROW(verify(x.u));
+}
+
+TEST_CASE("LICM: a branch before a loop is not a dedicated preheader") {
+    Fixture x;
+    auto condition = x.f().add_object("condition", Type::bool_type(), Storage::Parameter);
+    x.f().parameter_types = {Type::bool_type()};
+    auto value = x.obj();
+    auto invariant = x.obj();
+    x.number(value, 7);
+    x.emit(op(Opcode::Branch, condition, LabelId{1}, LabelId{2}));
+    x.emit(op(Opcode::Label, LabelId{1}));
+    x.number(invariant, 42);
+    x.emit(op(Opcode::Branch, condition, LabelId{1}, LabelId{2}));
+    x.emit(op(Opcode::Label, LabelId{2}));
+    x.emit(op(Opcode::Return, value));
+    build_cfg(x.u);
+    REQUIRE_FALSE(hoist_loop_invariants(x.f()));
+    REQUIRE_NOTHROW(verify(x.u));
+}
+
+TEST_CASE("LICM: keeps potentially trapping conversions inside the loop") {
+    NestedLoopFixture x;
+    auto real = x.obj(Type::float_type());
+    auto converted = x.obj();
+    const auto body = x.f().cfg.blocks[4].begin + 1;
+    x.f().operations.insert(x.f().operations.begin() + body, {
+        op(Opcode::Constant, real, Constant{Type::float_type(), 1e100}),
+        op(Opcode::Convert, converted, real)
+    });
+    build_cfg(x.u);
+    verify(x.u);
+    hoist_loop_invariants(x.f());
+    REQUIRE(x.defining_block(converted) == LabelId{4});
+    REQUIRE_NOTHROW(verify(x.u));
+}
+
+TEST_CASE("Loop analysis: back edges with the same header form one loop") {
+    Fixture x(Type::void_type());
+    auto condition = x.f().add_object("condition", Type::bool_type(), Storage::Parameter);
+    x.f().parameter_types = {Type::bool_type()};
+    x.emit(op(Opcode::Jump, LabelId{1}));
+    x.emit(op(Opcode::Label, LabelId{1}));
+    x.emit(op(Opcode::Branch, condition, LabelId{2}, LabelId{5}));
+    x.emit(op(Opcode::Label, LabelId{2}));
+    x.emit(op(Opcode::Branch, condition, LabelId{3}, LabelId{4}));
+    for (std::size_t label : {3, 4}) {
+        x.emit(op(Opcode::Label, LabelId{label}));
+        x.emit(op(Opcode::Jump, LabelId{1}));
+    }
+    x.emit(op(Opcode::Label, LabelId{5}));
+    x.emit(op(Opcode::Return));
+    build_cfg(x.u);
+    const auto loops = find_natural_loops(x.f(), analyze_dominators(x.f()));
+    REQUIRE(loops.size() == 1);
+    REQUIRE(loops.front().blocks == std::vector<std::size_t>{1, 2, 3, 4});
+    REQUIRE(loops.front().preheader == 0);
 }

@@ -32,7 +32,7 @@ bool dominates(const DominatorInfo& info, std::size_t dominator, std::size_t blo
     return block < info.dominators.size() && info.dominators[block][dominator];
 }
 
-bool pure_operation(const Operation& operation) {
+bool pure_operation(const Operation& operation, const Function& function) {
     // LICM moves only operations whose result does not depend on memory or control flow
     switch (operation.opcode) {
     case Opcode::Constant: case Opcode::Copy:
@@ -40,8 +40,12 @@ bool pure_operation(const Operation& operation) {
     case Opcode::BitAnd: case Opcode::BitOr: case Opcode::BitXor:
     case Opcode::Shl: case Opcode::Shr: case Opcode::Neg: case Opcode::LogicalNot: case Opcode::BitNot:
     case Opcode::Eq: case Opcode::Ne: case Opcode::Lt: case Opcode::Gt: case Opcode::Le: case Opcode::Ge:
-    case Opcode::Convert:
         return true;
+    case Opcode::Convert: {
+        // A float-to-integer conversion can trap when a loop would otherwise be skipped
+        const auto source = std::get<ObjectId>(operation.args[1]);
+        return !source.global && function.objects[source.index].type.kind != TypeKind::Float;
+    }
     default:
         return false;
     }
@@ -147,11 +151,13 @@ std::vector<NaturalLoop> find_natural_loops(const Function& function,
             // Header and source are the first two members of the natural loop
             std::set<std::size_t> members{header, source};
             std::deque<std::size_t> pending;
-            pending.push_back(source);
+            // A self-loop must not walk through the header's outside predecessors
+            if (source != header) pending.push_back(source);
             while (!pending.empty()) {
                 const auto block = pending.front();
                 pending.pop_front();
                 for (const auto predecessor : function.cfg.blocks[block].predecessors) {
+                    if (dominators.rpo_index[predecessor] == no_block) continue;
                     // Walking predecessors collects every block that can reach the back edge
                     if (members.insert(predecessor).second && predecessor != header)
                         pending.push_back(predecessor);
@@ -161,100 +167,154 @@ std::vector<NaturalLoop> find_natural_loops(const Function& function,
             NaturalLoop loop;
             loop.header = header;
             loop.blocks.assign(members.begin(), members.end());
-            std::vector<std::size_t> outside_predecessors;
-            for (const auto predecessor : function.cfg.blocks[header].predecessors)
-                if (!members.contains(predecessor)) outside_predecessors.push_back(predecessor);
-            // LICM needs exactly one outside predecessor as an insertion point
-            if (outside_predecessors.size() == 1) loop.preheader = outside_predecessors[0];
-
             const auto duplicate = std::find_if(loops.begin(), loops.end(), [&](const NaturalLoop& other) {
-                return other.header == loop.header && other.blocks == loop.blocks;
+                return other.header == loop.header;
             });
             if (duplicate == loops.end()) loops.push_back(std::move(loop));
+            else {
+                // Several back edges to one header belong to the same loop
+                members.insert(duplicate->blocks.begin(), duplicate->blocks.end());
+                duplicate->blocks.assign(members.begin(), members.end());
+            }
         }
+    }
+    for (auto& loop : loops) {
+        std::vector<std::size_t> outside;
+        for (const auto predecessor : function.cfg.blocks[loop.header].predecessors)
+            if (std::find(loop.blocks.begin(), loop.blocks.end(), predecessor) == loop.blocks.end())
+                outside.push_back(predecessor);
+        // Resolve the preheader after merging all back edges of the loop
+        if (outside.size() == 1) loop.preheader = outside.front();
     }
     return loops;
 }
 
-bool hoist_loop_invariants(Function& function) {
-    // Move safe invariant operations before a loop's unique preheader jump
-    build_cfg(function);
-    const auto dominators = analyze_dominators(function);
-    const auto loops = find_natural_loops(function, dominators);
-    for (const auto& loop : loops) {
-        // Multiple loop entries would require edge splitting or several insertion points
-        if (loop.preheader == no_block) continue;
+namespace {
+std::vector<std::size_t> find_invariants(const Function& function, const NaturalLoop& loop,
+                                        const DominatorInfo& dominators) {
+    std::vector<bool> in_loop(function.cfg.blocks.size());
+    for (const auto block : loop.blocks) in_loop[block] = true;
 
-        const auto& preheader = function.cfg.blocks[loop.preheader];
-        std::set<std::size_t> loop_blocks(loop.blocks.begin(), loop.blocks.end());
-        std::vector<std::size_t> definition_count(function.objects.size());
-        std::vector<std::size_t> candidates;
-        for (const auto block : loop.blocks) {
-            const auto& basic_block = function.cfg.blocks[block];
-            for (std::size_t i = basic_block.begin; i + 1 < basic_block.end; ++i) {
-                const auto destination = definition(function.operations[i]);
-                // Count definitions before selecting invariant candidates
-                if (destination && !destination->global) ++definition_count[destination->index];
+    std::vector<std::size_t> operation_block(function.operations.size());
+    std::vector<std::vector<std::size_t>> definitions(function.objects.size());
+    std::vector<bool> protected_objects(function.objects.size());
+    for (std::size_t i = 0; i < function.objects.size(); ++i) {
+        const auto& type = function.objects[i].type;
+        protected_objects[i] = !type.is_scalar() || type.kind == TypeKind::Pointer;
+    }
+    for (std::size_t block = 0; block < function.cfg.blocks.size(); ++block) {
+        const auto& range = function.cfg.blocks[block];
+        for (std::size_t i = range.begin; i < range.end; ++i) {
+            operation_block[i] = block;
+            const auto& operation = function.operations[i];
+            // Include call results, even though Call is the last operation of a block
+            if (const auto destination = definition(operation); destination && !destination->global)
+                definitions[destination->index].push_back(i);
+            if (operation.opcode == Opcode::AddressOf || operation.opcode == Opcode::FieldAddress ||
+                operation.opcode == Opcode::ElementAddress) {
+                const auto source = std::get<ObjectId>(operation.args[1]);
+                if (!source.global) protected_objects[source.index] = true;
             }
         }
+    }
 
-        std::set<std::size_t> invariant_objects;
-        bool found;
-        // Repeat because one invariant operation can make another invariant
-        do {
-            found = false;
-            for (const auto block : loop.blocks) {
-                const auto& basic_block = function.cfg.blocks[block];
-                for (std::size_t i = basic_block.begin; i + 1 < basic_block.end; ++i) {
-                    const auto& operation = function.operations[i];
-                    const auto destination = definition(operation);
-                    // Terminators, side effects and instructions without a result stay put
-                    if (!destination || destination->global || !pure_operation(operation)) continue;
-                    if (std::find(candidates.begin(), candidates.end(), i) != candidates.end()) continue;
-                    // A destination reassigned in the loop cannot be safely hoisted
-                    if (definition_count[destination->index] != 1) continue;
-                    bool invariant = true;
-                    for (const auto object : uses(operation, function, TranslationUnit{})) {
-                        if (object.global) continue;
-                        bool defined_in_loop = false;
-                        for (const auto other_block : loop.blocks) {
-                            const auto& other = function.cfg.blocks[other_block];
-                            for (std::size_t j = other.begin; j < other.end; ++j)
-                                if (definition(function.operations[j]) == object) defined_in_loop = true;
-                        }
-                        // Internal sources must already be known invariant
-                        if (defined_in_loop && !invariant_objects.contains(object.index)) invariant = false;
-                    }
-                    if (invariant) {
-                        // This destination can be used by a later invariant candidate
-                        candidates.push_back(i);
-                        invariant_objects.insert(destination->index);
-                        found = true;
-                    }
+    const auto insertion = function.cfg.blocks[loop.preheader].end - 1;
+    std::vector<bool> selected(function.operations.size());
+    auto invariant_source = [&](ObjectId source) {
+        // Globals and address-taken objects may change through calls or aliases
+        if (source.global || protected_objects[source.index]) return false;
+        const auto& sites = definitions[source.index];
+        for (const auto site : sites) {
+            if (in_loop[operation_block[site]])
+                return sites.size() == 1 && selected[site];
+        }
+        // A value defined outside the loop must already exist at the insertion point
+        if (function.objects[source.index].storage == Storage::Parameter) return true;
+        for (const auto site : sites) {
+            const auto block = operation_block[site];
+            if (block == loop.preheader && site < insertion) return true;
+            if (block != loop.preheader && dominates(dominators, block, loop.preheader)) return true;
+        }
+        return false;
+    };
+
+    std::vector<std::size_t> candidates;
+    bool found;
+    do {
+        found = false;
+        for (const auto block : loop.blocks) {
+            const auto& range = function.cfg.blocks[block];
+            for (std::size_t i = range.begin; i + 1 < range.end; ++i) {
+                const auto& operation = function.operations[i];
+                const auto destination = definition(operation);
+                if (selected[i] || !destination || destination->global || !pure_operation(operation, function)) continue;
+                if (protected_objects[destination->index]) continue;
+                // HIR is not SSA: a previous definition can be needed when the loop runs zero times
+                if (definitions[destination->index].size() != 1 ||
+                    function.objects[destination->index].storage == Storage::Parameter) continue;
+
+                bool invariant = true;
+                // Pure value operations read only args[1] and args[2]
+                for (std::size_t arg = 1; arg < operation.args.size(); ++arg)
+                    if (const auto* source = std::get_if<ObjectId>(&operation.args[arg]))
+                        if (!invariant_source(*source)) invariant = false;
+                if (invariant) {
+                    selected[i] = true;
+                    // Producers are selected first, so this order preserves dependencies
+                    candidates.push_back(i);
+                    found = true;
                 }
             }
-        } while (found);
-        if (candidates.empty()) continue;
+        }
+    } while (found);
+    return candidates;
+}
 
-        std::vector<bool> hoist(function.operations.size());
-        std::vector<Operation> moved;
-        for (const auto index : candidates) {
-            hoist[index] = true;
-            // Keep the original order when moving operations to the preheader
-            moved.push_back(std::move(function.operations[index]));
-        }
-        const auto insertion = preheader.end - 1;
-        std::vector<Operation> result;
-        for (std::size_t i = 0; i < function.operations.size(); ++i) {
-            // Insert immediately before the preheader terminator
-            if (i == insertion) result.insert(result.end(), moved.begin(), moved.end());
-            if (!hoist[i]) result.push_back(std::move(function.operations[i]));
-        }
-        function.operations = std::move(result);
-        build_cfg(function);
-        return true;
+void move_invariants(Function& function, const NaturalLoop& loop,
+                     const std::vector<std::size_t>& candidates) {
+    std::vector<bool> hoist(function.operations.size());
+    for (const auto index : candidates) hoist[index] = true;
+    const auto insertion = function.cfg.blocks[loop.preheader].end - 1;
+    std::vector<Operation> result;
+    for (std::size_t i = 0; i < function.operations.size(); ++i) {
+        if (i == insertion)
+            for (const auto index : candidates) result.push_back(std::move(function.operations[index]));
+        if (!hoist[i]) result.push_back(std::move(function.operations[i]));
     }
-    return false;
+    function.operations = std::move(result);
+    build_cfg(function);
+}
+}
+
+bool hoist_loop_invariants(Function& function) {
+    if (function.external) return false;
+    build_cfg(function);
+    bool changed = false;
+    while (true) {
+        const auto dominators = analyze_dominators(function);
+        auto loops = find_natural_loops(function, dominators);
+        // Process inner loops first, then try lifting their invariants beyond the outer loops
+        std::stable_sort(loops.begin(), loops.end(), [](const NaturalLoop& left, const NaturalLoop& right) {
+            return left.blocks.size() < right.blocks.size();
+        });
+
+        bool moved = false;
+        for (const auto& loop : loops) {
+            if (loop.preheader == no_block) continue;
+            const auto& preheader = function.cfg.blocks[loop.preheader];
+            // A branching predecessor is not a dedicated preheader
+            if (preheader.successors.size() != 1 || preheader.successors.front().block != loop.header ||
+                function.operations[preheader.end - 1].opcode != Opcode::Jump) continue;
+            const auto candidates = find_invariants(function, loop, dominators);
+            if (candidates.empty()) continue;
+            move_invariants(function, loop, candidates);
+            changed = true;
+            moved = true;
+            // Recompute block ranges and loops before trying another nesting level
+            break;
+        }
+        if (!moved) return changed;
+    }
 }
 
 void dump_rpo(const TranslationUnit& unit, std::ostream& out) {
