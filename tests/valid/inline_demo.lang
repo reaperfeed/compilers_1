@@ -1,0 +1,17 @@
+// Expected result: 29
+i32 square(i32 x) {
+    return x * x;
+}
+
+i32 choose(i32 x) {
+    if (x < 0) {
+        return square(2);
+    }
+    return square(x);
+}
+
+i32 main() {
+    i32 first = choose(3);
+    i32 second = choose(-1);
+    return first + second + square(4);
+}
