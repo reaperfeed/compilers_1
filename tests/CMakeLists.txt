@@ -66,3 +66,7 @@ endif()
 add_executable(optimizer_tests optimizer_tests.cpp)
 target_link_libraries(optimizer_tests PRIVATE hir Catch2::Catch2WithMain)
 catch_discover_tests(optimizer_tests)
+
+add_executable(inliner_tests inliner_tests.cpp)
+target_link_libraries(inliner_tests PRIVATE hir Catch2::Catch2WithMain)
+catch_discover_tests(inliner_tests)

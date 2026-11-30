@@ -68,6 +68,35 @@ class CodegenTests(unittest.TestCase):
     def test_constant_return(self):
         self.source("i32 main() { return 2 + 3; }", code=5)
 
+    def test_inline_demo(self):
+        self.source("tests/valid/inline_demo.lang", code=29, existing=True)
+
+    def test_inline_parameter_assignment_preserves_the_argument(self):
+        self.source("""
+            i32 change(i32 x) { x += 1; return x; }
+            i32 main() { i32 value = 7; i32 result = change(value); return value * 10 + result; }
+        """, code=78)
+
+    def test_inline_returns_and_void_calls_preserve_side_effects(self):
+        self.source("""
+            void show(i32 x) { printi(x); return; }
+            i32 choose(i32 x) {
+                if (x < 0) { show(1); return 7; }
+                show(2); return 9;
+            }
+            i32 main() { i32 a = choose(-1); i32 b = choose(1); return a + b; }
+        """, expected="12", code=16)
+
+    def test_inline_callee_with_a_loop(self):
+        self.source("""
+            i32 sum(i32 count) {
+                i32 total = 0; i32 i = 0;
+                while (i < count) { total += i; i += 1; }
+                return total;
+            }
+            i32 main() { return sum(4); }
+        """, code=6)
+
     def test_existing_multiple_loops(self):
         self.source("tests/valid/multiple_loops.lang", code=38, existing=True)
 

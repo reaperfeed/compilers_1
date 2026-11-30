@@ -65,6 +65,34 @@ class FrontendTests(unittest.TestCase):
         self.assertNotIn("i32 99", outputs["cfg.dot"])
         self.assertNotIn("unreachable", outputs["cfg.dot"])
 
+    def test_inline_flags_and_cfg_before_after(self):
+        source = 'i32 twice(i32 x) { return x * 2; } i32 main() { return twice(7); }'
+        result, baseline = self.invoke(source, check_only=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("call ", baseline["hir.txt"])
+        for flags in [("--inline",), ("--optimize",), ("--inline-max-callee", "100")]:
+            with self.subTest(flags=flags):
+                result, outputs = self.invoke(source, check_only=True,
+                                              flags=(*flags, "--cfg-before", "before.dot"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(outputs["before.dot"], baseline["cfg.dot"])
+                self.assertNotIn("call ", outputs["hir.txt"])
+
+    def test_inline_zero_thresholds_preserve_calls(self):
+        source = 'i32 twice(i32 x) { return x * 2; } i32 main() { return twice(7); }'
+        for option in ["--inline-max-callee", "--inline-max-caller"]:
+            result, outputs = self.invoke(source, check_only=True, flags=(option, "0"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("call ", outputs["hir.txt"])
+
+    def test_inline_limits_require_non_negative_integers(self):
+        for option in ["--inline-max-callee", "--inline-max-caller"]:
+            for value in ["-1", "abc", "1.5", "3x", "", "99999999999999999999999999"]:
+                with self.subTest(option=option, value=value):
+                    result, _ = self.invoke('i32 main() { return 0; }', flags=(option, value))
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("requires a non-negative integer", result.stderr)
+
     def test_original_valid_programs(self):
         expected = {
             "arrays": "sum of squares 0..9 = 285",

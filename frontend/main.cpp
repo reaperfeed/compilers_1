@@ -4,6 +4,7 @@
 #include "lexer.hpp"
 #include "hir/lowering.hpp"
 #include "hir/optimizer.hpp"
+#include "hir/inliner.hpp"
 #include "hir/loop_optimizer.hpp"
 #include "lir/lowering.hpp"
 #include "lir/c_codegen.hpp"
@@ -11,6 +12,7 @@
 #include "semantic.hpp"
 
 #include <cstdio>
+#include <charconv>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -18,7 +20,9 @@
 
 namespace {
 void usage(const char* executable) {
-    std::cerr << "Usage: " << executable << " [--optimize] [--check-only] [--hir PATH] [--cfg PATH] [--cfg-before PATH] [--rpo PATH] [--dom PATH] [--loops PATH] [--analysis-dot PATH] [--lir PATH] [--emit-c PATH] [--ast PATH] <file.lang> [args...]\n";
+    std::cerr << "Usage: " << executable << " [--optimize] [--inline] [--inline-max-callee N] [--inline-max-caller M] [--check-only] [--hir PATH] [--cfg PATH] [--cfg-before PATH] [--rpo PATH] [--dom PATH] [--loops PATH] [--analysis-dot PATH] [--lir PATH] [--emit-c PATH] [--ast PATH] <file.lang> [args...]\n"
+              << "Inline defaults: N=32 (callee size < N), M=256 (caller size after inline <= M).\n"
+              << "Sizes count all HIR operations, including labels and parameter/return copies.\n";
 }
 template <class Action>
 void write(const std::string& path, Action&& action) {
@@ -43,6 +47,8 @@ void write_outputs(const ast::AstTree& tree, const hir::TranslationUnit& unit,
 int main(int argc, char** argv) {
     bool check_only = false;
     bool optimize = false;
+    bool inline_calls = false;
+    hir::InlineOptions inline_options;
     std::string ast_path = "ast.dot", hir_path = "hir.txt", cfg_path = "cfg.dot", lir_path = "lir.txt";
     std::string c_path, cfg_before_path, rpo_path, dominators_path, loops_path, analysis_dot_path;
     int index = 1;
@@ -51,6 +57,21 @@ int main(int argc, char** argv) {
         if (option == "--") { ++index; break; }
         if (option == "--help" || option == "-h") { usage(argv[0]); return 0; }
         if (option == "--optimize") { optimize = true; ++index; continue; }
+        if (option == "--inline") { inline_calls = true; ++index; continue; }
+        if (option == "--inline-max-callee" || option == "--inline-max-caller") {
+            if (index + 1 >= argc) { usage(argv[0]); return 1; }
+            const std::string value = argv[index + 1];
+            auto& limit = option == "--inline-max-callee" ? inline_options.max_callee_operations
+                                                         : inline_options.max_caller_operations;
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), limit);
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) {
+                std::cerr << option << " requires a non-negative integer\n";
+                return 1;
+            }
+            inline_calls = true;
+            index += 2;
+            continue;
+        }
         if (option == "--check-only") { check_only = true; ++index; continue; }
         if (option == "--hir" || option == "--cfg" || option == "--cfg-before" || option == "--rpo" ||
             option == "--dom" || option == "--loops" || option == "--analysis-dot" ||
@@ -106,6 +127,7 @@ int main(int argc, char** argv) {
             write(analysis_dot_path, [&](auto& out) { hir::dump_loop_analysis_dot(unit, out); });
             std::cout << "[Loop analysis DOT written to " << analysis_dot_path << "]\n";
         }
+        if (optimize || inline_calls) hir::inline_small_functions(unit, inline_options);
         if (optimize) hir::optimize_local(unit);
         auto low_unit = lir::lower(unit);
         write_outputs(builder.tree(), unit, low_unit, ast_path, hir_path, cfg_path, lir_path);
